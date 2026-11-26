@@ -119,3 +119,44 @@ or the profile dies looking like it has no credentials.
 
 MIT. No warranty: these scripts rewrite `fallback_model:` blocks in your config files, so read
 `--dry-run` before you run the real thing.
+
+## Guard rails — the checks that catch silent failures
+
+Four failures this setup actually had, each turned into a check rather than a rule to remember:
+
+| check | the failure it catches |
+|---|---|
+| `hermes_patch.py check` | `hermes update` restores package files and silently removes the dispatcher's hold + verifier guards |
+| `crew_brief_guard.py` | a role brief edited in one place only: the worker keeps running the older text |
+| `report_contract_tests.py` | a board report that prints the same nothing for *paused*, *empty* and *database broken* |
+| `model_ledger.py --worst` | the fleet quietly running on the local fallback while the config claims a free pool |
+
+`guardrails.sh` runs all four and prints only on failure — wire it to a quiet local cron:
+
+```bash
+hermes cron create "60m" --name "Guard rails (local checks)" \
+  --script guardrails.sh --no-agent --deliver local
+```
+
+### The dispatcher patch
+
+`scripts/patches/kanban_hold_guard.patch` adds two guards to the Hermes dispatcher itself:
+
+- **owner hold** — a `.paused` / `.hold.json` marker beside `kanban.db`, or the board named in
+  the global hold list, makes every dispatch path a no-op, so a manual `hermes kanban dispatch`
+  cannot walk past a pause the gateway tick honours. It prints
+  `HELD: board is paused/held by the owner`, because a held board that looks identical to an
+  idle board is the same silent-degradation bug wearing a different hat.
+- **verifier independence** — a card carrying `producer: <profile>` is never spawned on that
+  same profile, so no lane grades work it would have written itself.
+
+Apply with `python scripts/hermes_patch.py apply`, verify with `check`. `guardrails.sh` reports
+when either guard is missing, so a package update cannot remove them quietly.
+
+### Role briefs
+
+`examples/briefs/` holds four contract-shaped briefs — coordinator, worker, content, verifier.
+They are deliberately short: each line is a rule a real failure produced. The verifier one
+carries a `BLOCKER / SHOULD-FIX / NIT` taxonomy where the tag decides the verdict, and the rule
+that a green suite is not proof: name the behaviour you observed, and if "nothing configured"
+and "it failed" print the same line, that is a blocker.

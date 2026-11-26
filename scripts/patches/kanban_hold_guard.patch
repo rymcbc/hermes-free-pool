@@ -1,0 +1,168 @@
+diff --git a/hermes_cli/kanban_db_dispatch.py b/hermes_cli/kanban_db_dispatch.py
+index dc3eab65e9..5842dc4ab7 100644
+--- a/hermes_cli/kanban_db_dispatch.py
++++ b/hermes_cli/kanban_db_dispatch.py
+@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
+ from __future__ import annotations
+ 
+ import contextlib
++import json
+ import os
+ import re
+ import signal
+@@ -146,6 +147,14 @@ class DispatchResult:
+     skipped_locked: bool = False
+     """True when another process held the board's dispatch lock: this tick did
+     no DB writes; the lock holder is making progress on the same board."""
++    skipped_held: bool = False
++    """True when the owner has the board paused or held. No claims, no spawns:
++    the marker is on disk, so a manual ``hermes kanban dispatch`` cannot walk past
++    a pause the gateway tick honours."""
++    skipped_verifier_self: list[str] = field(default_factory=list)
++    """Verification cards skipped because the assignee is the producer named in
++    the card body (``producer: <profile>``). A lane grading its own output is a
++    QA hole a green run never shows."""
+     memory_pressure: Optional[str] = None
+     """Memory pressure that restricted this tick: ``"critical"`` (no new
+     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
+@@ -1621,6 +1630,12 @@ def check_respawn_guard(
+     err = _kb._lossy_text(row["last_failure_error"])
+     latest_outcome = latest_run["outcome"] if latest_run is not None else None
+     if err and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
++        # A "requeued without counting a failure" stamp is the dispatcher's OWN note that this
++        # exit was not the card's fault. Reading it back later as an auth/quota blocker traps
++        # the card permanently, because nothing ever clears the text. Measured 2026-11-21:
++        # four cards sat unspawnable behind their own rate-limit stamps while workers were idle.
++        if "without counting a failure" in err.lower():
++            return None
+         return "blocker_auth"
+ 
+     # Review-lane spawns stop here: a recent completed run and a fresh PR URL
+@@ -1977,6 +1992,72 @@ def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
+         return "unknown"
+ 
+ 
++_PRODUCER_RE = re.compile(r"^\s*producer:\s*([A-Za-z0-9_.\-]+)\s*$", re.MULTILINE)
++
++
++def board_hold_reason(board: Optional[str]) -> Optional[str]:
++    """Why this board is held by the owner, or ``None``.
++
++    Markers, in order: ``.paused`` / ``.hold.json`` beside the board's ``kanban.db``,
++    then the board's name in the global ``.hold.json`` list. Checked on every
++    dispatch path so invoking the CLI directly cannot bypass a pause.
++    """
++    try:
++        root = Path(_kb.kanban_db_path(board=board)).parent
++    except Exception:
++        return None
++    for name in (".paused", ".hold.json"):
++        if (root / name).exists():
++            return name
++    global_hold = root.parent / ".hold.json"
++    if board and global_hold.exists():
++        try:
++            data = json.loads(global_hold.read_text(encoding="utf-8"))
++        except Exception:
++            return None
++        if board in (data.get("hold") or []):
++            return "hold list"
++    return None
++
++
++def _producer_hint(conn, row) -> Optional[str]:
++    """The ``producer: <profile>`` line from a card body, if any.
++
++    The ready-row query does not always select ``body``, so fall back to a
++    by-id read rather than silently returning None - a guard that never fires
++    is worse than no guard.
++    """
++    body = None
++    try:
++        body = row["body"]
++    except Exception:
++        body = None
++    if body is None:
++        try:
++            hit = conn.execute("SELECT body FROM tasks WHERE id = ?", (row["id"],)).fetchone()
++            body = (hit[0] if hit else None) or ""
++        except Exception:
++            return None
++    match = _PRODUCER_RE.search(body or "")
++    return match.group(1).strip() if match else None
++
++
++def _spawn_jitter(index: int) -> None:
++    """Spread concurrent spawns so several workers do not hit one model in the
++    same second. ``HERMES_KANBAN_SPAWN_JITTER`` is the total budget in seconds
++    (default 6); index 0 never waits."""
++    if index <= 0:
++        return
++    try:
++        budget = float(os.environ.get("HERMES_KANBAN_SPAWN_JITTER", "6"))
++    except ValueError:
++        return
++    if budget <= 0:
++        return
++    import random
++    time.sleep(min(budget, random.uniform(0.4, 1.4) * index))
++
++
+ def dispatch_once(
+     conn: sqlite3.Connection,
+     *,
+@@ -2000,6 +2081,12 @@ def dispatch_once(
+     ``skipped_locked=True`` and writes nothing; the lock is keyed on the
+     resolved DB path so unrelated boards tick in parallel.
+     """
++    hold = board_hold_reason(board)
++    if hold is not None:
++        # Owner control beats every other rule: a paused board claims nothing and
++        # spawns nothing, whatever process asked it to tick.
++        return DispatchResult(skipped_held=True)
++
+     def _locked_tick() -> DispatchResult:
+         return _dispatch_once_locked(
+             conn,
+@@ -2090,6 +2177,13 @@ def _dispatch_lane_task(
+                         or last["payload"] != _kb._json_or_null({"assignee": assignee})):
+                     _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
+         return False
++    # A verifier must never grade its own producer. Independent-verification cards
++    # name the producing profile (``producer: <profile>``) in the body; when the
++    # assignee matches it, skip rather than spawn a lane grading its own output.
++    producer = _producer_hint(conn, row)
++    if producer and producer == (assignee or "").strip():
++        result.skipped_verifier_self.append(task_id)
++        return False
+     # Per-profile cap: one profile's local model / API quota / browser pool
+     # must not be overwhelmed by a fan-out even with global headroom.
+     if per_profile_cap is not None:
+@@ -2147,6 +2241,7 @@ def _dispatch_lane_task(
+         # Force-load sdlc-review; the kanban lifecycle is already in every
+         # worker's system prompt via KANBAN_GUIDANCE.
+         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
++    _spawn_jitter(len(result.spawned))
+     try:
+         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
+         if pid:
+diff --git a/hermes_cli/kanban_ops.py b/hermes_cli/kanban_ops.py
+index 37acd1872e..0134452e50 100644
+--- a/hermes_cli/kanban_ops.py
++++ b/hermes_cli/kanban_ops.py
+@@ -112,9 +112,15 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
+             ],
+             "rate_limited": res.rate_limited,
+             "skipped_locked": res.skipped_locked,
++            "skipped_held": res.skipped_held,
++            "skipped_verifier_self": res.skipped_verifier_self,
+             "memory_pressure": res.memory_pressure,
+         }, ascii=True)
+         return 0
++    if res.skipped_held:
++        print("HELD:         board is paused/held by the owner - nothing claimed, nothing spawned")
++    if res.skipped_verifier_self:
++        print(f"Verifier self:{len(res.skipped_verifier_self):4d}  {', '.join(res.skipped_verifier_self)}")
+     print(f"Reclaimed:    {res.reclaimed}")
+     if res.reaped_terminal_workers:
+         print(f"Reaped workers of finished tasks: {', '.join(res.reaped_terminal_workers)}")
