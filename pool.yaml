@@ -1,0 +1,136 @@
+# THE free model pool — one definition, every worker lane.
+#
+# Edit THIS file, then:  python scripts/pool_sync.py --dry-run   (inspect)
+#                        python scripts/pool_sync.py             (apply)
+#
+# pool_sync.py writes one chain PER PROFILE, because one shared chain has every concurrent
+# worker hitting the same model first — we then generate the 429s we blame on the providers.
+# Per profile it does three things:
+#
+#   1. LANE ROUTING  — the profile name picks a tier order (TIER_ORDER in pool_sync.py):
+#        programmer*        code, strong, fast, last    capable writers first
+#        verifier*          strong, code, fast, last    a DIFFERENT family from the producer
+#        writer*/crew*      fast, strong, code, last    cheap and quick
+#        researcher*        fast, strong, code, last
+#        creative-director  strong, fast, code, last
+#   2. HEALTH        — state/pool_health.json (scripts/pool_health.py) demotes a model that
+#                      is 429ing until its cooldown expires.
+#   3. ROTATION      — the composed chain is rotated by a hash of the profile name, so six
+#                      concurrent workers start on six different models.
+#
+# MEASURED 2026-11-26 on this box: rate limits are PER MODEL, not per provider —
+#   nvidia nemotron-3-ultra 429 while mistral-large 200 / kimi 200 / glm 200, same key.
+#   google gemini-3-flash-preview 429 while gemini-3.5-flash-lite answered 200 in 0.5s.
+#   kilo ling-3.2 429 while kilo-auto and nemotron-lightning answered 200.
+# EXCEPTIONS (per ACCOUNT, cannot be spread): cloudflare-ai (10k neurons/day) and the
+#   orca-router free tier. Those stay last — bonus capacity, never a backbone.
+#
+# `lanes:` is an allowlist. Code models are programmer-only so a verifier never grades work
+# in the same family it would have written itself.
+#
+# local-llama is the LAST hop by ruling: the free pool is for work, local is the safety net.
+
+pool:
+  # ---- FAST: sub-second, general, safe for every lane -------------------------------
+  - provider: google-ai
+    model: gemini-3.5-flash-lite
+    tier: fast
+    family: google
+    note: 0.5s measured; per-model quota, survives its siblings 429ing
+
+  - provider: google-ai
+    model: gemini-3.1-flash-lite
+    tier: fast
+    family: google
+    note: 0.5s measured; separate quota bucket from the other lite model
+
+  - provider: kilo-gateway
+    model: nvidia/nemotron-3.5-lightning:free
+    tier: fast
+    family: kilo
+    note: 0.4s measured
+
+  - provider: nvidia-nim
+    model: mistralai/mistral-large-4-1t-a52b
+    tier: fast
+    family: mistral
+    note: 0.4s measured; answered while nemotron-3-ultra was 429
+
+  # ---- CODE: slower, more capable. Programmer lanes start here -----------------------
+  - provider: nvidia-nim
+    model: z-ai/glm-5.3-flash
+    tier: code
+    family: glm
+    lanes: programmer,programmer2,programmer3,programmer4,crew-worker
+    note: 32.8s measured; a slow capable model beats redoing work from a fast weak one
+
+  - provider: nvidia-nim
+    model: moonshotai/kimi-k3.1-pro
+    tier: code
+    family: kimi
+    lanes: programmer,programmer2,programmer3,programmer4,crew-worker
+    note: 35.3s measured; strong coder
+
+  - provider: nvidia-nim
+    model: nvidia/nemotron-3-ultra-550b-a55b
+    tier: code
+    family: nemotron
+    note: 1.6s when healthy; their safety screener trips this model first
+
+  - provider: cloudflare-ai
+    model: '@cf/qwen/qwen2.5-coder-32b-instruct'
+    tier: code
+    family: qwen
+    lanes: programmer,programmer2,programmer3,programmer4,crew-worker
+    note: ACCOUNT-capped (10k neurons/day) — bonus capacity, never a backbone
+
+  # ---- STRONG: capable general, verifier lanes start here ----------------------------
+  - provider: google-ai
+    model: gemini-3.6-flash
+    tier: strong
+    family: google
+    note: its own per-model quota, separate from the lite models
+
+  - provider: google-ai
+    model: gemini-3-flash-preview
+    tier: strong
+    family: google
+    note: first to 429 historically; kept for the days it is fresh
+
+  - provider: kilo-gateway
+    model: kilo-auto/free
+    tier: strong
+    family: kilo
+    note: 0.7-1.5s measured; the most consistently alive leg tonight
+
+  - provider: kilo-gateway
+    model: recursive/flint-v1.0:free
+    tier: strong
+    family: kilo
+    note: gateway router, separate bucket from kilo-auto
+
+  - provider: kilo-gateway
+    model: inclusionai/ling-3.2-flash:free
+    tier: strong
+    family: ling
+    note: 429ed while other kilo models answered — per-model confirmed
+
+  # ---- LAST: account-capped or local. Never a primary --------------------------------
+  - provider: orca-router
+    model: orcarouter/free
+    tier: last
+    family: orca
+    note: per-ACCOUNT capacity; every free model there dies together
+
+  - provider: openrouter
+    model: inclusionai/ling-3.2-flash:free
+    tier: last
+    family: openrouter
+    note: free-models-per-day cap; 429 until reset or credits
+
+  - provider: local-llama
+    model: Qwen3.8-9B-Distill-uncensored-heretic.Q4_K_M.gguf
+    base_url: http://127.0.0.1:8080/v1
+    tier: last
+    family: local
+    note: local safety net; id is what llama.cpp actually serves, not the old nickname
